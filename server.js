@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const fetch = require('node-fetch');
 const xml2js = require('xml2js');
+const ICAL = require('ical.js');
 // uuid больше не нужен - используем простые числовые ID
 const os = require('os');
 const multer = require('multer');
@@ -94,62 +95,119 @@ function getServerIPs() {
     return ips;
 }
 
-// Парсинг iCalendar данных
-function parseICalendar(icalData) {
-    const events = [];
-    const lines = icalData.split('\n');
-    let currentEvent = null;
-
-    for (let line of lines) {
-        line = line.trim();
-
-        if (line === 'BEGIN:VEVENT') {
-            currentEvent = {};
-        } else if (line === 'END:VEVENT' && currentEvent) {
-            events.push(currentEvent);
-            currentEvent = null;
-        } else if (currentEvent) {
-            if (line.startsWith('SUMMARY:')) {
-                currentEvent.name = line.substring(8);
-            } else if (line.startsWith('DTSTART')) {
-                const value = line.split(':').pop();
-                currentEvent.dateFrom = parseICalDate(value);
-            } else if (line.startsWith('DTEND')) {
-                const value = line.split(':').pop();
-                currentEvent.dateTo = parseICalDate(value);
-            } else if (line.startsWith('ORGANIZER')) {
-                const match = line.match(/CN=([^;:]+)/);
-                if (match) {
-                    currentEvent.organizer = match[1];
-                }
-            } else if (line.startsWith('DESCRIPTION:')) {
-                currentEvent.description = line.substring(12);
-            }
-        }
+// Получение имени организатора
+function getOrganizerName(vevent) {
+    const organizer = vevent.getFirstProperty('organizer');
+    if (organizer) {
+        const cn = organizer.getParameter('cn');
+        if (cn) return cn;
+        const val = organizer.getFirstValue();
+        if (val) return val.replace('mailto:', '');
     }
-
-    return events;
+    return null;
 }
 
-// Парсинг даты iCalendar
-function parseICalDate(dateStr) {
-    // Формат: 20231225T100000Z или 20231225T100000
-    if (dateStr.length >= 15) {
-        const year = dateStr.substring(0, 4);
-        const month = dateStr.substring(4, 6);
-        const day = dateStr.substring(6, 8);
-        const hour = dateStr.substring(9, 11);
-        const minute = dateStr.substring(11, 13);
-        const second = dateStr.substring(13, 15);
+// Парсинг iCalendar данных с поддержкой повторяющихся событий
+function parseICalendar(icalData) {
+    const events = [];
 
-        const date = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}`);
-        if (dateStr.endsWith('Z')) {
-            // UTC время - конвертируем в локальное
-            return date;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+
+    try {
+        const jcalData = ICAL.parse(icalData);
+        const vcalendar = new ICAL.Component(jcalData);
+        const vevents = vcalendar.getAllSubcomponents('vevent');
+
+        for (const vevent of vevents) {
+            const event = new ICAL.Event(vevent);
+
+            // Пропускаем события с RECURRENCE-ID (они обрабатываются отдельно)
+            if (vevent.hasProperty('recurrence-id')) {
+                const recurrenceId = vevent.getFirstProperty('recurrence-id');
+                const recStart = recurrenceId.getFirstValue().toJSDate();
+
+                // Проверяем, попадает ли перенесённое событие на сегодня
+                const start = event.startDate.toJSDate();
+                const end = event.endDate.toJSDate();
+
+                if (start >= today && start < tomorrow) {
+                    events.push({
+                        name: event.summary,
+                        dateFrom: start,
+                        dateTo: end,
+                        organizer: getOrganizerName(vevent),
+                        description: event.description
+                    });
+                }
+                continue;
+            }
+
+            // Повторяющееся событие
+            if (event.isRecurring()) {
+                const iterator = event.iterator();
+                let next;
+                let count = 0;
+                const maxIterations = 500; // защита от бесконечного цикла
+
+                while ((next = iterator.next()) && count < maxIterations) {
+                    count++;
+                    const occurrenceStart = next.toJSDate();
+
+                    // Прошли сегодняшний день - выходим
+                    if (occurrenceStart >= tomorrow) break;
+
+                    // Ещё не дошли до сегодня - пропускаем
+                    if (occurrenceStart < today) continue;
+
+                    // Проверяем EXDATE (исключённые даты)
+                    const dominated = event.getOccurrenceDetails(next);
+
+                    const duration = event.duration;
+                    const endTime = new Date(occurrenceStart.getTime() + duration.toSeconds() * 1000);
+
+                    events.push({
+                        name: event.summary,
+                        dateFrom: occurrenceStart,
+                        dateTo: endTime,
+                        organizer: getOrganizerName(vevent),
+                        description: event.description
+                    });
+                }
+            } else {
+                // Обычное одиночное событие
+                const start = event.startDate.toJSDate();
+                const end = event.endDate.toJSDate();
+
+                if (start >= today && start < tomorrow) {
+                    events.push({
+                        name: event.summary,
+                        dateFrom: start,
+                        dateTo: end,
+                        organizer: getOrganizerName(vevent),
+                        description: event.description
+                    });
+                }
+            }
         }
-        return date;
+    } catch (e) {
+        console.error('Ошибка парсинга iCal:', e);
     }
-    return new Date(dateStr);
+
+    // Убираем дубликаты по времени начала
+    const unique = [];
+    const seen = new Set();
+    for (const ev of events) {
+        const key = `${ev.dateFrom.getTime()}-${ev.name}`;
+        if (!seen.has(key)) {
+            seen.add(key);
+            unique.push(ev);
+        }
+    }
+
+    return unique;
 }
 
 // Получение событий из CalDAV
@@ -587,16 +645,16 @@ function generateRoomHTML(room, events, currentEvent, isFree) {
             align-items: center;
         }
         .current-event {
-            flex: 0 1 auto;
+            flex: 1;
             display: flex;
             flex-direction: column;
             justify-content: center;
             align-items: center;
             position: relative;
             backdrop-filter: blur(5px);
-            padding: 70px 50px;
+            padding: 70px 50px 90px 50px;
             margin: auto 8px;
-            min-width: 70%;
+            min-width: 75%;
         }
         .current-event.free {
             background: rgba(0, 239, 64, 0.35);
@@ -628,13 +686,14 @@ function generateRoomHTML(room, events, currentEvent, isFree) {
         }
         .current-event .details {
             position: absolute;
-            bottom: 15px;
-            left: 15px;
+            bottom: 25px;
+            left: 25px;
             font-size: clamp(0.9rem, 2.2vh, 1.3rem);
             text-align: left;
+            line-height: 1.6;
         }
         .current-event .details p {
-            margin: 2px 0;
+            margin: 4px 0;
         }
         .schedule {
             flex: 0 0 280px;
@@ -725,7 +784,6 @@ function generateRoomHTML(room, events, currentEvent, isFree) {
                 <h2>Занято</h2>
                 <div class="event-name-wrapper"><div class="event-name">${escapeHtml(currentEvent?.name || 'Событие')}</div></div>
                 <div class="details">
-                    ${currentEvent?.organizer ? `<p>Организатор: ${escapeHtml(currentEvent.organizer)}</p>` : ''}
                     <p>Время: ${formatTime(currentEvent?.dateFrom)} - ${formatTime(currentEvent?.dateTo)}</p>
                     <p id="remaining">До окончания: ${remainingMinutes} мин.</p>
                 </div>
