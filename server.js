@@ -7,12 +7,14 @@ const ICAL = require('ical.js');
 // uuid больше не нужен - используем простые числовые ID
 const os = require('os');
 const multer = require('multer');
+const ews = require('./ews');
 
-// Устанавливаем московский часовой пояс
-process.env.TZ = 'Europe/Moscow';
+// Часовой пояс: по умолчанию московский
+process.env.TZ = process.env.TZ || 'Europe/Moscow';
 
 const app = express();
-const PORT = 8085;
+const PORT = parseInt(process.env.PORT, 10) || 8085;
+const HOST = process.env.HOST || '0.0.0.0';
 
 // Настройка multer для загрузки файлов
 const storage = multer.diskStorage({
@@ -304,18 +306,35 @@ async function fetchCalDAVEvents(caldavUrl, username, password) {
     }
 }
 
+// События комнаты на сегодня: Exchange, если указан ящик, иначе CalDAV
+async function getRoomEvents(room) {
+    let events = [];
+    if (room.ewsMailbox) {
+        events = await ews.fetchEwsEvents(room.ewsMailbox);
+    } else if (room.caldavUrl) {
+        events = await fetchCalDAVEvents(room.caldavUrl, room.username, room.password);
+    }
+    return events.sort((a, b) => new Date(a.dateFrom) - new Date(b.dateFrom));
+}
+
+// Комната для админки: без пароля
+function publicRoom({ password, ...room }) {
+    return { ...room, hasPassword: Boolean(password) };
+}
+
 // ============== API ==============
 
 // Получить все комнаты
 app.get('/api/rooms', (req, res) => {
     const rooms = loadRooms();
     const ips = getServerIPs();
-    res.json({ rooms, serverIPs: ips, port: PORT });
+    const safe = Object.fromEntries(Object.entries(rooms).map(([id, room]) => [id, publicRoom(room)]));
+    res.json({ rooms: safe, serverIPs: ips, port: PORT, ewsConfigured: ews.isConfigured() });
 });
 
 // Добавить комнату
 app.post('/api/rooms', (req, res) => {
-    const { name, caldavUrl, username, password } = req.body;
+    const { name, ewsMailbox, caldavUrl, username, password } = req.body;
 
     if (!name) {
         return res.status(400).json({ error: 'Название комнаты обязательно' });
@@ -327,6 +346,7 @@ app.post('/api/rooms', (req, res) => {
     rooms[id] = {
         id,
         name,
+        ewsMailbox: (ewsMailbox || '').trim(),
         caldavUrl: caldavUrl || '',
         username: username || '',
         password: password || '',
@@ -334,13 +354,13 @@ app.post('/api/rooms', (req, res) => {
     };
 
     saveRooms(rooms);
-    res.json({ success: true, room: rooms[id] });
+    res.json({ success: true, room: publicRoom(rooms[id]) });
 });
 
 // Обновить комнату
 app.put('/api/rooms/:id', (req, res) => {
     const { id } = req.params;
-    const { name, caldavUrl, username, password } = req.body;
+    const { name, ewsMailbox, caldavUrl, username, password } = req.body;
 
     const rooms = loadRooms();
 
@@ -351,13 +371,14 @@ app.put('/api/rooms/:id', (req, res) => {
     rooms[id] = {
         ...rooms[id],
         name: name || rooms[id].name,
+        ewsMailbox: ewsMailbox !== undefined ? ewsMailbox.trim() : rooms[id].ewsMailbox,
         caldavUrl: caldavUrl !== undefined ? caldavUrl : rooms[id].caldavUrl,
         username: username !== undefined ? username : rooms[id].username,
-        password: password !== undefined ? password : rooms[id].password
+        password: password || rooms[id].password // пустое поле — пароль не меняем
     };
 
     saveRooms(rooms);
-    res.json({ success: true, room: rooms[id] });
+    res.json({ success: true, room: publicRoom(rooms[id]) });
 });
 
 // Удалить комнату
@@ -441,14 +462,12 @@ app.get('/api/rooms/:id/events', async (req, res) => {
 
     const room = rooms[id];
 
-    if (!room.caldavUrl) {
-        return res.json({ events: [], currentEvent: null, isFree: true });
+    let events;
+    try {
+        events = await getRoomEvents(room);
+    } catch (e) {
+        return res.json({ events: [], currentEvent: null, isFree: null, error: e.message });
     }
-
-    const events = await fetchCalDAVEvents(room.caldavUrl, room.username, room.password);
-
-    // Сортируем по времени
-    events.sort((a, b) => new Date(a.dateFrom) - new Date(b.dateFrom));
 
     // Определяем текущее событие
     const now = new Date();
@@ -486,24 +505,27 @@ app.get('/room/:id', async (req, res) => {
     let currentEvent = null;
     let isFree = true;
 
-    if (room.caldavUrl) {
-        events = await fetchCalDAVEvents(room.caldavUrl, room.username, room.password);
-        events.sort((a, b) => new Date(a.dateFrom) - new Date(b.dateFrom));
+    let offline = false;
 
-        const now = new Date();
-        for (const event of events) {
-            const start = new Date(event.dateFrom);
-            const end = new Date(event.dateTo);
-            if (now >= start && now < end) {
-                currentEvent = event;
-                isFree = false;
-                break;
-            }
+    try {
+        events = await getRoomEvents(room);
+    } catch (e) {
+        offline = true; // нет данных — не показываем комнату свободной
+    }
+
+    const now = new Date();
+    for (const event of events) {
+        const start = new Date(event.dateFrom);
+        const end = new Date(event.dateTo);
+        if (now >= start && now < end) {
+            currentEvent = event;
+            isFree = false;
+            break;
         }
     }
 
     // Проверяем rmspanel параметр
-    const desiredParam = isFree ? 'green' : 'red';
+    const desiredParam = offline ? 'white' : isFree ? 'green' : 'red';
     const currentParam = req.query.rmspanel;
 
     if (currentParam !== desiredParam) {
@@ -511,11 +533,11 @@ app.get('/room/:id', async (req, res) => {
     }
 
     // Отправляем HTML
-    res.send(generateRoomHTML(room, events, currentEvent, isFree));
+    res.send(generateRoomHTML(room, events, currentEvent, isFree, offline));
 });
 
 // Генерация HTML страницы комнаты
-function generateRoomHTML(room, events, currentEvent, isFree) {
+function generateRoomHTML(room, events, currentEvent, isFree, offline = false) {
     const eventsHTML = events.map(event => {
         const startTime = new Date(event.dateFrom).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
         const endTime = new Date(event.dateTo).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -547,7 +569,9 @@ function generateRoomHTML(room, events, currentEvent, isFree) {
 
     // Определяем что показывать в футере - всегда показываем
     let footerContent;
-    if (nextEvent) {
+    if (offline) {
+        footerContent = 'Расписание временно недоступно';
+    } else if (nextEvent) {
         const nextTime = new Date(nextEvent.dateFrom).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
         footerContent = `Следующее: ${escapeHtml(nextEvent.name || 'Событие')} в ${nextTime}`;
     } else {
@@ -777,8 +801,10 @@ function generateRoomHTML(room, events, currentEvent, isFree) {
     </div>
 
     <div class="main">
-        <div class="glass current-event ${isFree ? 'free' : 'booked'}">
-            ${isFree ? `
+        <div class="glass current-event ${offline ? '' : isFree ? 'free' : 'booked'}">
+            ${offline ? `
+                <h2>Нет связи с календарём</h2>
+            ` : isFree ? `
                 <h2>Свободно</h2>
             ` : `
                 <h2>Занято</h2>
@@ -793,7 +819,7 @@ function generateRoomHTML(room, events, currentEvent, isFree) {
         <div class="glass schedule">
             <h2>Расписание на сегодня</h2>
             <ul>
-                ${eventsHTML || '<li>Нет событий</li>'}
+                ${eventsHTML || (offline ? '<li>Нет данных</li>' : '<li>Нет событий</li>')}
             </ul>
         </div>
     </div>
@@ -844,7 +870,7 @@ app.get('/', (req, res) => {
     res.redirect('/admin');
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, HOST, () => {
     const ips = getServerIPs();
     console.log('');
     console.log('╔════════════════════════════════════════════╗');

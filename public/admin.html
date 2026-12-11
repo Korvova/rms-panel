@@ -381,6 +381,12 @@
                 </div>
 
                 <div class="form-group">
+                    <label for="ewsMailbox">Ящик переговорной в Exchange</label>
+                    <input type="text" id="ewsMailbox" placeholder="room1@company.ru">
+                    <small>Если указан, расписание берётся из Exchange, поля CalDAV не нужны</small>
+                </div>
+
+                <div class="form-group">
                     <label for="caldavUrl">CalDAV URL</label>
                     <input type="text" id="caldavUrl" placeholder="https://calendar.example.com/dav/...">
                     <small>URL календаря в формате CalDAV или прямая ссылка на .ics файл</small>
@@ -393,7 +399,7 @@
 
                 <div class="form-group">
                     <label for="caldavPassword">Пароль</label>
-                    <input type="password" id="caldavPassword" placeholder="Пароль для CalDAV">
+                    <input type="password" id="caldavPassword" placeholder="Пустое поле — пароль не меняется" autocomplete="new-password">
                 </div>
 
                 <div class="modal-actions">
@@ -421,11 +427,9 @@
 
         // Отображение информации о сервере
         function renderServerInfo() {
-            const { serverIPs, port } = serverData;
-            const ip = serverIPs[0] || 'localhost';
 
             document.getElementById('serverInfo').innerHTML = `
-                Сервер доступен по адресу: <code>http://${ip}:${port}/</code>
+                Сервер доступен по адресу: <code>${location.origin}/</code>
                 <br><small style="color: #888">Используйте URL комнаты из карточки для планшета</small>
             `;
         }
@@ -438,8 +442,7 @@
             let html = '';
 
             for (const room of rooms) {
-                const ip = serverData.serverIPs[0] || 'localhost';
-                const roomUrl = `http://${ip}:${serverData.port}/room/${room.id}`;
+                const roomUrl = `${location.origin}/room/${room.id}`;
 
                 html += `
                     <div class="room-card" data-room-id="${room.id}">
@@ -456,7 +459,7 @@
                         </div>
 
                         <div class="caldav-info">
-                            ${room.caldavUrl ? '✓ CalDAV настроен' : '⚠ CalDAV не настроен'}
+                            ${room.ewsMailbox ? '✓ Exchange: ' + escapeHtml(room.ewsMailbox) : room.caldavUrl ? '✓ CalDAV настроен' : '⚠ Календарь не настроен'}
                         </div>
 
                         <div class="events-list" id="events-${room.id}">
@@ -510,7 +513,9 @@
                 // Обновляем статус
                 const statusContainer = document.getElementById(`status-${roomId}`);
                 if (statusContainer) {
-                    statusContainer.innerHTML = data.isFree
+                    statusContainer.innerHTML = data.error
+                        ? `<span class="status">Нет связи: ${escapeHtml(data.error)}</span>`
+                        : data.isFree
                         ? '<span class="status free">Свободно</span>'
                         : '<span class="status booked">Занято</span>';
                 }
@@ -551,6 +556,7 @@
             document.getElementById('modalTitle').textContent = 'Добавить комнату';
             document.getElementById('roomId').value = '';
             document.getElementById('roomName').value = '';
+            document.getElementById('ewsMailbox').value = '';
             document.getElementById('caldavUrl').value = '';
             document.getElementById('caldavUsername').value = '';
             document.getElementById('caldavPassword').value = '';
@@ -565,9 +571,10 @@
             document.getElementById('modalTitle').textContent = 'Редактировать комнату';
             document.getElementById('roomId').value = roomId;
             document.getElementById('roomName').value = room.name;
+            document.getElementById('ewsMailbox').value = room.ewsMailbox || '';
             document.getElementById('caldavUrl').value = room.caldavUrl || '';
             document.getElementById('caldavUsername').value = room.username || '';
-            document.getElementById('caldavPassword').value = room.password || '';
+            document.getElementById('caldavPassword').value = '';
             document.getElementById('roomModal').classList.add('active');
         }
 
@@ -583,6 +590,7 @@
             const roomId = document.getElementById('roomId').value;
             const data = {
                 name: document.getElementById('roomName').value,
+                ewsMailbox: document.getElementById('ewsMailbox').value,
                 caldavUrl: document.getElementById('caldavUrl').value,
                 username: document.getElementById('caldavUsername').value,
                 password: document.getElementById('caldavPassword').value
@@ -627,6 +635,7 @@
 
         // Копирование в буфер
         function copyToClipboard(text) {
+            if (!navigator.clipboard) return prompt('Скопируйте адрес:', text); // по http буфер недоступен
             navigator.clipboard.writeText(text).then(() => {
                 alert('Скопировано: ' + text);
             });
