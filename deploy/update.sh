@@ -6,10 +6,8 @@ main() {
     cd /opt/rms-panel
     echo "Было:  $(git log -1 --format='%h %s')"
     git pull --ff-only
-    npm ci --omit=dev --no-audit --no-fund
-    systemctl restart rms-panel
-    sleep 3
-    systemctl is-active --quiet rms-panel || { journalctl -u rms-panel -n 20 --no-pager; exit 1; }
+    bash deploy/install.sh
     echo "Стало: $(git log -1 --format='%h %s')"
+    exit
 }
 main "$@"

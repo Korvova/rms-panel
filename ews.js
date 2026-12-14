@@ -4,9 +4,8 @@ const http = require('http');
 const https = require('https');
 const xml2js = require('xml2js');
 const ntlm = require('./ntlm');
+const { cached } = require('./cache');
 
-const CACHE_MS = (parseInt(process.env.EWS_CACHE_SECONDS, 10) || 30) * 1000;
-const STALE_MS = 10 * 60 * 1000; // столько показываем прошлое расписание, если Exchange не отвечает
 const TIMEOUT_MS = 15000;
 
 const ERRORS = {
@@ -168,29 +167,6 @@ async function fetchFresh(mailbox) {
     return parseFindItem(res.text);
 }
 
-const cache = new Map();
-
-// Один запрос на ящик раз в CACHE_MS, сколько бы панелей его ни показывало
-async function fetchEwsEvents(mailbox) {
-    const key = mailbox.toLowerCase();
-    const day = new Date().toDateString();
-    let c = cache.get(key);
-    if (!c || c.day !== day) {
-        c = { day, at: 0, events: null, error: null, tried: 0, pending: null };
-        cache.set(key, c);
-    }
-    if (Date.now() - c.tried >= CACHE_MS && !c.pending) {
-        c.pending = fetchFresh(mailbox)
-            .then(events => Object.assign(c, { events, at: Date.now(), error: null }))
-            .catch(error => {
-                c.error = error;
-                console.error(`EWS ${mailbox}: ${error.message}`);
-            })
-            .finally(() => Object.assign(c, { tried: Date.now(), pending: null }));
-    }
-    if (c.pending) await c.pending;
-    if (c.error && (!c.events || Date.now() - c.at > STALE_MS)) throw c.error;
-    return c.events.slice();
-}
+const fetchEwsEvents = mailbox => cached(`ews|${mailbox.toLowerCase()}`, `EWS ${mailbox}`, () => fetchFresh(mailbox));
 
 module.exports = { fetchEwsEvents, fetchFresh, parseFindItem, isConfigured };

@@ -1,13 +1,10 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
-const fetch = require('node-fetch');
-const xml2js = require('xml2js');
-const ICAL = require('ical.js');
-// uuid больше не нужен - используем простые числовые ID
 const os = require('os');
 const multer = require('multer');
 const ews = require('./ews');
+const caldav = require('./caldav');
 
 // Часовой пояс: по умолчанию московский
 process.env.TZ = process.env.TZ || 'Europe/Moscow';
@@ -16,40 +13,51 @@ const app = express();
 const PORT = parseInt(process.env.PORT, 10) || 8085;
 const HOST = process.env.HOST || '0.0.0.0';
 
-// Настройка multer для загрузки файлов
-const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        const uploadDir = path.join(__dirname, 'public', 'uploads');
-        if (!fs.existsSync(uploadDir)) {
-            fs.mkdirSync(uploadDir, { recursive: true });
-        }
-        cb(null, uploadDir);
-    },
-    filename: (req, file, cb) => {
-        const ext = path.extname(file.originalname);
-        const roomId = req.params.id || 'temp';
-        cb(null, `bg_${roomId}${ext}`);
-    }
-});
+// Фоновые картинки: имя файла задаёт сервер, из запроса берём только расширение
+const IMAGE_TYPES = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp' };
+const UPLOADS = path.join(__dirname, 'public', 'uploads');
+fs.mkdirSync(UPLOADS, { recursive: true });
 
 const upload = multer({
-    storage,
-    limits: { fileSize: 10 * 1024 * 1024 }, // 10MB max
+    storage: multer.diskStorage({
+        destination: UPLOADS,
+        filename: (req, file, cb) => cb(null, `bg_${req.params.id}_${Date.now()}${path.extname(file.originalname).toLowerCase()}`)
+    }),
+    limits: { fileSize: 10 * 1024 * 1024, files: 1 },
     fileFilter: (req, file, cb) => {
-        const allowedTypes = /jpeg|jpg|png|gif|webp/;
-        const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-        const mimetype = allowedTypes.test(file.mimetype);
-        if (extname && mimetype) {
-            cb(null, true);
-        } else {
-            cb(new Error('Только изображения (jpeg, jpg, png, gif, webp)'));
-        }
+        const ok = IMAGE_TYPES[path.extname(file.originalname).toLowerCase()] === file.mimetype;
+        cb(ok ? null : new Error('Только изображения (jpeg, jpg, png, gif, webp)'), ok);
     }
 });
 
 // Middleware
-app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    res.set({
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    });
+    // Изменения принимаем только со своей же страницы (защита от CSRF)
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+        const origin = req.get('origin');
+        let foreign = req.get('sec-fetch-site') === 'cross-site';
+        if (origin) {
+            try { foreign = foreign || new URL(origin).host !== req.get('host'); } catch (e) { foreign = true; }
+        }
+        if (foreign) return res.status(403).json({ error: 'Запрос с чужой страницы отклонён' });
+    }
+    next();
+});
+app.use(express.json({ limit: '50kb' }));
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+// Номер комнаты — только цифры
+app.param('id', (req, res, next, id) => /^\d{1,9}$/.test(id) ? next() : res.status(404).send('Комната не найдена'));
+
+const safe = fn => (req, res, next) => fn(req, res, next).catch(next);
+const text = v => typeof v === 'string' ? v.trim().slice(0, 500) : undefined;
 
 // Путь к файлу с данными комнат
 const ROOMS_FILE = path.join(__dirname, 'data', 'rooms.json');
@@ -66,14 +74,18 @@ function loadRooms() {
             return JSON.parse(fs.readFileSync(ROOMS_FILE, 'utf8'));
         }
     } catch (e) {
-        console.error('Ошибка загрузки rooms.json:', e);
+        console.error('Ошибка загрузки rooms.json:', e.message);
+        throw new Error('Список комнат повреждён: ' + ROOMS_FILE); // иначе следующая запись сотрёт его
     }
     return {};
 }
 
 // Сохранение комнат
 function saveRooms(rooms) {
-    fs.writeFileSync(ROOMS_FILE, JSON.stringify(rooms, null, 2));
+    // В файле пароли CalDAV: читать может только служба. Пишем через временный файл, чтобы не потерять список при сбое
+    const tmp = ROOMS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(rooms, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, ROOMS_FILE);
 }
 
 // Генерация следующего числового ID
@@ -97,222 +109,13 @@ function getServerIPs() {
     return ips;
 }
 
-// Получение имени организатора
-function getOrganizerName(vevent) {
-    const organizer = vevent.getFirstProperty('organizer');
-    if (organizer) {
-        const cn = organizer.getParameter('cn');
-        if (cn) return cn;
-        const val = organizer.getFirstValue();
-        if (val) return val.replace('mailto:', '');
-    }
-    return null;
-}
-
-// Парсинг iCalendar данных с поддержкой повторяющихся событий
-function parseICalendar(icalData) {
-    const events = [];
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    try {
-        const jcalData = ICAL.parse(icalData);
-        const vcalendar = new ICAL.Component(jcalData);
-        const vevents = vcalendar.getAllSubcomponents('vevent');
-
-        for (const vevent of vevents) {
-            const event = new ICAL.Event(vevent);
-
-            // Пропускаем события с RECURRENCE-ID (они обрабатываются отдельно)
-            if (vevent.hasProperty('recurrence-id')) {
-                const recurrenceId = vevent.getFirstProperty('recurrence-id');
-                const recStart = recurrenceId.getFirstValue().toJSDate();
-
-                // Проверяем, попадает ли перенесённое событие на сегодня
-                const start = event.startDate.toJSDate();
-                const end = event.endDate.toJSDate();
-
-                if (start >= today && start < tomorrow) {
-                    events.push({
-                        name: event.summary,
-                        dateFrom: start,
-                        dateTo: end,
-                        organizer: getOrganizerName(vevent),
-                        description: event.description
-                    });
-                }
-                continue;
-            }
-
-            // Повторяющееся событие
-            if (event.isRecurring()) {
-                const iterator = event.iterator();
-                let next;
-                let count = 0;
-                const maxIterations = 500; // защита от бесконечного цикла
-
-                while ((next = iterator.next()) && count < maxIterations) {
-                    count++;
-                    const occurrenceStart = next.toJSDate();
-
-                    // Прошли сегодняшний день - выходим
-                    if (occurrenceStart >= tomorrow) break;
-
-                    // Ещё не дошли до сегодня - пропускаем
-                    if (occurrenceStart < today) continue;
-
-                    // Проверяем EXDATE (исключённые даты)
-                    const dominated = event.getOccurrenceDetails(next);
-
-                    const duration = event.duration;
-                    const endTime = new Date(occurrenceStart.getTime() + duration.toSeconds() * 1000);
-
-                    events.push({
-                        name: event.summary,
-                        dateFrom: occurrenceStart,
-                        dateTo: endTime,
-                        organizer: getOrganizerName(vevent),
-                        description: event.description
-                    });
-                }
-            } else {
-                // Обычное одиночное событие
-                const start = event.startDate.toJSDate();
-                const end = event.endDate.toJSDate();
-
-                if (start >= today && start < tomorrow) {
-                    events.push({
-                        name: event.summary,
-                        dateFrom: start,
-                        dateTo: end,
-                        organizer: getOrganizerName(vevent),
-                        description: event.description
-                    });
-                }
-            }
-        }
-    } catch (e) {
-        console.error('Ошибка парсинга iCal:', e);
-    }
-
-    // Убираем дубликаты по времени начала
-    const unique = [];
-    const seen = new Set();
-    for (const ev of events) {
-        const key = `${ev.dateFrom.getTime()}-${ev.name}`;
-        if (!seen.has(key)) {
-            seen.add(key);
-            unique.push(ev);
-        }
-    }
-
-    return unique;
-}
-
-// Получение событий из CalDAV
-async function fetchCalDAVEvents(caldavUrl, username, password) {
-    try {
-        const auth = Buffer.from(`${username}:${password}`).toString('base64');
-
-        // Определяем даты для запроса (сегодня)
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const tomorrow = new Date(today);
-        tomorrow.setDate(tomorrow.getDate() + 1);
-
-        // Сначала пробуем простой GET запрос (для публичных .ics)
-        if (caldavUrl.endsWith('.ics')) {
-            const response = await fetch(caldavUrl, {
-                headers: {
-                    'Authorization': `Basic ${auth}`
-                }
-            });
-
-            if (response.ok) {
-                const icalData = await response.text();
-                const allEvents = parseICalendar(icalData);
-
-                // Фильтруем события на сегодня
-                return allEvents.filter(event => {
-                    if (!event.dateFrom) return false;
-                    const eventDate = new Date(event.dateFrom);
-                    return eventDate >= today && eventDate < tomorrow;
-                });
-            }
-        }
-
-        // CalDAV REPORT запрос
-        const reportBody = `<?xml version="1.0" encoding="utf-8" ?>
-<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-  <D:prop>
-    <D:getetag/>
-    <C:calendar-data/>
-  </D:prop>
-  <C:filter>
-    <C:comp-filter name="VCALENDAR">
-      <C:comp-filter name="VEVENT">
-        <C:time-range start="${today.toISOString().replace(/[-:]/g, '').split('.')[0]}Z"
-                      end="${tomorrow.toISOString().replace(/[-:]/g, '').split('.')[0]}Z"/>
-      </C:comp-filter>
-    </C:comp-filter>
-  </C:filter>
-</C:calendar-query>`;
-
-        const response = await fetch(caldavUrl, {
-            method: 'REPORT',
-            headers: {
-                'Authorization': `Basic ${auth}`,
-                'Content-Type': 'application/xml',
-                'Depth': '1'
-            },
-            body: reportBody
-        });
-
-        if (!response.ok) {
-            console.error('CalDAV error:', response.status, await response.text());
-            return [];
-        }
-
-        const xmlData = await response.text();
-        const parser = new xml2js.Parser();
-        const result = await parser.parseStringPromise(xmlData);
-
-        const events = [];
-        // Парсим ответ CalDAV
-        const responses = result['D:multistatus']?.['D:response'] ||
-                         result['d:multistatus']?.['d:response'] ||
-                         result['multistatus']?.['response'] || [];
-
-        for (const resp of responses) {
-            const propstat = resp['D:propstat'] || resp['d:propstat'] || resp['propstat'];
-            if (propstat) {
-                const prop = propstat[0]?.['D:prop'] || propstat[0]?.['d:prop'] || propstat[0]?.['prop'];
-                const calData = prop?.[0]?.['C:calendar-data'] || prop?.[0]?.['cal:calendar-data'] || prop?.[0]?.['calendar-data'];
-                if (calData) {
-                    const icalStr = Array.isArray(calData) ? calData[0] : calData;
-                    const parsed = parseICalendar(typeof icalStr === 'string' ? icalStr : icalStr._);
-                    events.push(...parsed);
-                }
-            }
-        }
-
-        return events;
-    } catch (error) {
-        console.error('Ошибка получения CalDAV:', error);
-        return [];
-    }
-}
-
 // События комнаты на сегодня: Exchange, если указан ящик, иначе CalDAV
 async function getRoomEvents(room) {
     let events = [];
     if (room.ewsMailbox) {
         events = await ews.fetchEwsEvents(room.ewsMailbox);
     } else if (room.caldavUrl) {
-        events = await fetchCalDAVEvents(room.caldavUrl, room.username, room.password);
+        events = await caldav.fetchCalDAVEvents(room);
     }
     return events.sort((a, b) => new Date(a.dateFrom) - new Date(b.dateFrom));
 }
@@ -320,6 +123,14 @@ async function getRoomEvents(room) {
 // Комната для админки: без пароля
 function publicRoom({ password, ...room }) {
     return { ...room, hasPassword: Boolean(password) };
+}
+
+function roomFields(body) {
+    const b = body || {};
+    return {
+        name: text(b.name), ewsMailbox: text(b.ewsMailbox), caldavUrl: text(b.caldavUrl), username: text(b.username),
+        password: typeof b.password === 'string' ? b.password.slice(0, 500) : undefined
+    };
 }
 
 // ============== API ==============
@@ -334,7 +145,7 @@ app.get('/api/rooms', (req, res) => {
 
 // Добавить комнату
 app.post('/api/rooms', (req, res) => {
-    const { name, ewsMailbox, caldavUrl, username, password } = req.body;
+    const { name, ewsMailbox, caldavUrl, username, password } = roomFields(req.body);
 
     if (!name) {
         return res.status(400).json({ error: 'Название комнаты обязательно' });
@@ -346,7 +157,7 @@ app.post('/api/rooms', (req, res) => {
     rooms[id] = {
         id,
         name,
-        ewsMailbox: (ewsMailbox || '').trim(),
+        ewsMailbox: ewsMailbox || '',
         caldavUrl: caldavUrl || '',
         username: username || '',
         password: password || '',
@@ -360,7 +171,7 @@ app.post('/api/rooms', (req, res) => {
 // Обновить комнату
 app.put('/api/rooms/:id', (req, res) => {
     const { id } = req.params;
-    const { name, ewsMailbox, caldavUrl, username, password } = req.body;
+    const { name, ewsMailbox, caldavUrl, username, password } = roomFields(req.body);
 
     const rooms = loadRooms();
 
@@ -371,7 +182,7 @@ app.put('/api/rooms/:id', (req, res) => {
     rooms[id] = {
         ...rooms[id],
         name: name || rooms[id].name,
-        ewsMailbox: ewsMailbox !== undefined ? ewsMailbox.trim() : rooms[id].ewsMailbox,
+        ewsMailbox: ewsMailbox !== undefined ? ewsMailbox : rooms[id].ewsMailbox,
         caldavUrl: caldavUrl !== undefined ? caldavUrl : rooms[id].caldavUrl,
         username: username !== undefined ? username : rooms[id].username,
         password: password || rooms[id].password // пустое поле — пароль не меняем
@@ -404,7 +215,10 @@ app.delete('/api/rooms/:id', (req, res) => {
 });
 
 // Загрузить фоновую картинку для комнаты
-app.post('/api/rooms/:id/background', upload.single('background'), (req, res) => {
+app.post('/api/rooms/:id/background', (req, res, next) => {
+    if (!loadRooms()[req.params.id]) return res.status(404).json({ error: 'Комната не найдена' });
+    upload.single('background')(req, res, err => err ? res.status(400).json({ error: err.message }) : next());
+}, (req, res) => {
     const { id } = req.params;
     const rooms = loadRooms();
 
@@ -452,7 +266,7 @@ app.delete('/api/rooms/:id/background', (req, res) => {
 });
 
 // Получить события комнаты
-app.get('/api/rooms/:id/events', async (req, res) => {
+app.get('/api/rooms/:id/events', safe(async (req, res) => {
     const { id } = req.params;
     const rooms = loadRooms();
 
@@ -487,12 +301,12 @@ app.get('/api/rooms/:id/events', async (req, res) => {
         currentEvent,
         isFree: currentEvent === null
     });
-});
+}));
 
 // ============== Страницы комнат ==============
 
 // Страница комнаты по ID
-app.get('/room/:id', async (req, res) => {
+app.get('/room/:id', safe(async (req, res) => {
     const { id } = req.params;
     const rooms = loadRooms();
 
@@ -534,7 +348,7 @@ app.get('/room/:id', async (req, res) => {
 
     // Отправляем HTML
     res.send(generateRoomHTML(room, events, currentEvent, isFree, offline));
-});
+}));
 
 // Генерация HTML страницы комнаты
 function generateRoomHTML(room, events, currentEvent, isFree, offline = false) {
@@ -868,6 +682,13 @@ app.get('/admin', (req, res) => {
 // Главная страница
 app.get('/', (req, res) => {
     res.redirect('/admin');
+});
+
+// Подробности ошибок — только в журнал
+app.use((err, req, res, next) => {
+    console.error(`${req.method} ${req.path}: ${err.message}`);
+    if (res.headersSent) return next(err);
+    res.status(err.status || 500).json({ error: 'Ошибка запроса' });
 });
 
 app.listen(PORT, HOST, () => {

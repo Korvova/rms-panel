@@ -4,7 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>RMS Panel - Админка</title>
-    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
     <style>
         * {
             margin: 0;
@@ -13,7 +12,7 @@
         }
 
         body {
-            font-family: 'Roboto', sans-serif;
+            font-family: 'Segoe UI', Roboto, Arial, sans-serif;
             background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
             min-height: 100vh;
             color: #fff;
@@ -383,22 +382,22 @@
                 <div class="form-group">
                     <label for="ewsMailbox">Ящик переговорной в Exchange</label>
                     <input type="text" id="ewsMailbox" placeholder="room1@company.ru">
-                    <small>Если указан, расписание берётся из Exchange, поля CalDAV не нужны</small>
+                    <small>Для Exchange заполните только это поле, остальные оставьте пустыми</small>
                 </div>
 
                 <div class="form-group">
                     <label for="caldavUrl">CalDAV URL</label>
                     <input type="text" id="caldavUrl" placeholder="https://calendar.example.com/dav/...">
-                    <small>URL календаря в формате CalDAV или прямая ссылка на .ics файл</small>
+                    <small>Для Яндекс 360, RuPost, Nextcloud: адрес календаря CalDAV или ссылка на .ics</small>
                 </div>
 
                 <div class="form-group">
-                    <label for="caldavUsername">Логин</label>
+                    <label for="caldavUsername">Логин CalDAV</label>
                     <input type="text" id="caldavUsername" placeholder="user@example.com">
                 </div>
 
                 <div class="form-group">
-                    <label for="caldavPassword">Пароль</label>
+                    <label for="caldavPassword">Пароль приложения CalDAV</label>
                     <input type="password" id="caldavPassword" placeholder="Пустое поле — пароль не меняется" autocomplete="new-password">
                 </div>
 
@@ -412,6 +411,9 @@
 
     <script>
         let serverData = { rooms: {}, serverIPs: [], port: 8080 };
+
+        // Панели открывают комнаты по http: админка на https может быть с внутренним сертификатом
+        const panelOrigin = location.protocol === 'https:' ? `http://${location.hostname}` : location.origin;
 
         // Загрузка данных
         async function loadData() {
@@ -429,7 +431,7 @@
         function renderServerInfo() {
 
             document.getElementById('serverInfo').innerHTML = `
-                Сервер доступен по адресу: <code>${location.origin}/</code>
+                Сервер доступен по адресу: <code>${panelOrigin}/</code>
                 <br><small style="color: #888">Используйте URL комнаты из карточки для планшета</small>
             `;
         }
@@ -442,7 +444,7 @@
             let html = '';
 
             for (const room of rooms) {
-                const roomUrl = `${location.origin}/room/${room.id}`;
+                const roomUrl = `${panelOrigin}/room/${room.id}`;
 
                 html += `
                     <div class="room-card" data-room-id="${room.id}">
