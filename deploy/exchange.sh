@@ -66,7 +66,7 @@ if grep -qiE 'certificate|CERT_|unable to (verify|get)' "$tmp/out"; then
     if [ "$(openssl x509 -in "$tmp/leaf.pem" -noout -subject_hash)" = "$(openssl x509 -in "$tmp/leaf.pem" -noout -issuer_hash)" ]; then
         echo "   Отпечаток SHA-1 (на сервере Exchange это Thumbprint):"
         echo "   $(openssl x509 -in "$tmp/leaf.pem" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)"
-        echo "Сверьте отпечаток на сервере Exchange командой: Get-ExchangeCertificate | Format-List Subject, Thumbprint"
+        echo "Сверьте отпечаток на сервере Exchange командой: Get-ChildItem Cert:\\LocalMachine\\My | Format-Table Thumbprint, Subject"
         answer="$(ask 'Отпечаток совпал, доверять? Напишите да: ')"
         case "$answer" in да|Да|ДА|yes|y) trust "$tmp/leaf.pem" ;; *) echo "Не сохраняю."; exit 1 ;; esac
     else

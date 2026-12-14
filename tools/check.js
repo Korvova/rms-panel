@@ -37,7 +37,8 @@ function fromAdmin() {
             events.forEach(e => console.log(`          ${hm(e.dateFrom)}–${hm(e.dateTo)}  ${e.name}`));
         } catch (e) {
             failed++;
-            console.log(`ОШИБКА  ${title}: ${e.message}${e.code && !e.message.includes(e.code) ? ` [${e.code}]` : ''}`);
+            const message = e.message.replace(/; if the root CA is installed locally.*/, '');
+            console.log(`ОШИБКА  ${title}: ${message}${e.code && !e.message.includes(e.code) ? ` [${e.code}]` : ''}`);
         }
     }
     process.exit(failed ? 1 : 0);
