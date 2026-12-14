@@ -102,7 +102,16 @@ cat > /usr/local/bin/rms-panel-exchange <<'EX'
 [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
 exec bash /opt/rms-panel/deploy/exchange.sh "$@"
 EX
-chmod 755 /usr/local/bin/rms-panel-check /usr/local/bin/rms-panel-exchange
+cat > /usr/local/bin/rms-panel-caldav <<'DAV'
+#!/bin/bash
+# Показать адреса календарей CalDAV (Яндекс 360, RuPost, Nextcloud)
+read -r -p "Сервер CalDAV, например caldav.yandex.ru: " server
+read -r -p "Логин (почта целиком): " user
+read -r -s -p "Пароль приложения (не виден при вводе): " CALDAV_PASSWORD; echo
+export CALDAV_PASSWORD
+exec /usr/bin/node /opt/rms-panel/tools/caldav-list.js "$server" "$user"
+DAV
+chmod 755 /usr/local/bin/rms-panel-{check,exchange,caldav}
 
 step "6/7 Веб-сервер и вход в админку"
 if [ ! -f /etc/nginx/rms-panel.htpasswd ]; then

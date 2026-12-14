@@ -1,3 +1,11 @@
 *.sh text eol=lf
+*.js text eol=lf
+*.kt text eol=lf
+*.kts text eol=lf
+*.html text eol=lf
+*.json text eol=lf
 *.example text eol=lf
+gradlew text eol=lf
+*.bat text eol=crlf
 *.apk binary
+*.jar binary

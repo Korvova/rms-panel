@@ -134,9 +134,41 @@ async function fetchFresh({ caldavUrl, username, password }) {
     return events;
 }
 
+// Все календари учётной записи: [{ name, url }]. Нужно, чтобы узнать адрес календаря переговорной
+async function listCalendars({ server, username, password }) {
+    const base = new URL(/^https?:/.test(server) ? server : `https://${server}`);
+    const propfind = async (url, depth, prop) => {
+        const xml = await request(url, {
+            method: 'PROPFIND',
+            headers: {
+                Authorization: 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64'),
+                'Content-Type': 'application/xml; charset=utf-8',
+                Depth: depth
+            },
+            body: `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop>${prop}</D:prop></D:propfind>`
+        });
+        const doc = await xml2js.parseStringPromise(xml, { tagNameProcessors: [xml2js.processors.stripPrefix] }).catch(() => null);
+        if (!doc?.multistatus) throw new Error('по этому адресу не сервер CalDAV');
+        return (doc.multistatus.response || []).map(r => ({
+            href: r.href[0]._ || r.href[0],
+            prop: Object.assign({}, ...(r.propstat || []).map(p => p.prop?.[0]).filter(p => p && typeof p === 'object'))
+        }));
+    };
+    const href = (list, name) => list.map(r => r.prop[name]?.[0]?.href?.[0]).map(h => h?._ || h).find(Boolean);
+
+    const principal = href(await propfind(base, '0', '<D:current-user-principal/>'), 'current-user-principal');
+    if (!principal) throw new Error('сервер не сообщил адрес учётной записи');
+    const home = href(await propfind(new URL(principal, base), '0', '<C:calendar-home-set/>'), 'calendar-home-set');
+    if (!home) throw new Error('сервер не сообщил, где лежат календари');
+    const homeUrl = new URL(home, base);
+    return (await propfind(homeUrl, '1', '<D:displayname/><D:resourcetype/>'))
+        .filter(r => r.prop.resourcetype?.[0]?.calendar)
+        .map(r => ({ name: String(r.prop.displayname?.[0]?._ || r.prop.displayname?.[0] || ''), url: new URL(r.href, homeUrl).href }));
+}
+
 function fetchCalDAVEvents(room) {
     const secret = crypto.createHash('sha256').update(`${room.username}\0${room.password}`).digest('hex');
     return cached(`caldav|${room.caldavUrl}|${secret}`, `CalDAV «${room.name}»`, () => fetchFresh(room));
 }
 
-module.exports = { fetchCalDAVEvents, fetchFresh, parseICalendar };
+module.exports = { fetchCalDAVEvents, listCalendars, fetchFresh, parseICalendar };

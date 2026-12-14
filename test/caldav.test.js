@@ -2,7 +2,7 @@ process.env.TZ = 'Europe/Moscow';
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
-const { parseICalendar, fetchFresh } = require('../caldav');
+const { parseICalendar, fetchFresh, listCalendars } = require('../caldav');
 
 const from = new Date('2026-12-14T00:00:00+03:00');
 const to = new Date('2026-12-15T00:00:00+03:00');
@@ -53,4 +53,19 @@ test('CalDAV: вход, ответ сервера и ошибки', async t => {
     await assert.rejects(go('/404'), /404/);
     await assert.rejects(go('/html'), /не календарь CalDAV/);
     await assert.rejects(fetchFresh({ caldavUrl: 'http://127.0.0.1:1/', username: '', password: '' }), /ECONNREFUSED|bad port/);
+});
+
+test('список календарей учётной записи', async t => {
+    const wrap = s => `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${s}</d:multistatus>`;
+    const item = (href, prop) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${prop}</d:prop></d:propstat></d:response>`;
+    const srv = http.createServer((req, res) => res.writeHead(207).end(wrap({
+        '/': item('/', '<d:current-user-principal><d:href>/p/u/</d:href></d:current-user-principal>'),
+        '/p/u/': item('/p/u/', '<c:calendar-home-set><d:href>/cal/u/</d:href></c:calendar-home-set>'),
+        '/cal/u/': item('/cal/u/', '<d:resourcetype><d:collection/></d:resourcetype>')
+            + item('/cal/u/events-1/', '<d:displayname>Владивосток</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>')
+    }[req.url])));
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    t.after(() => srv.close());
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    assert.deepEqual(await listCalendars({ server: base, username: 'u', password: 'p' }), [{ name: 'Владивосток', url: base + '/cal/u/events-1/' }]);
 });

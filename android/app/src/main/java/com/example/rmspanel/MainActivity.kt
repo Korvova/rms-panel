@@ -4,7 +4,7 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
@@ -22,12 +22,15 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.CoroutineScope
@@ -54,8 +57,7 @@ class MainActivity : ComponentActivity() {
 
         // Читаем сохранённые настройки
         val prefs = getSharedPreferences("my_prefs", MODE_PRIVATE)
-        val lastUrl = prefs.getString("last_url", "https://crm.brullov.com/app/rms-panel/")
-        currentUrl = lastUrl ?: "https://crm.brullov.com/app/rms-panel/"
+        currentUrl = prefs.getString("last_url", "") ?: ""
         kioskModeEnabled = prefs.getBoolean("kiosk_mode", false)
 
         // Если киоск-режим включён - запускаем его
@@ -212,15 +214,7 @@ class MainActivity : ComponentActivity() {
      */
     @Suppress("DEPRECATION")
     private fun clearDefaultLauncher() {
-        val pm = packageManager
-        val intent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_HOME)
-            addCategory(Intent.CATEGORY_DEFAULT)
-        }
-        val resolveInfos = pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-        for (info in resolveInfos) {
-            pm.clearPackagePreferredActivities(info.activityInfo.packageName)
-        }
+        packageManager.clearPackagePreferredActivities(packageName)
 
         Toast.makeText(
             this,
@@ -250,9 +244,12 @@ fun KioskScreen(
     var showPasswordDialog by remember { mutableStateOf(false) }
     var passwordInput by remember { mutableStateOf("") }
 
-    val correctPassword = "Asavuf81"
+    val lock = remember { SettingsLock(context) }
+    var repeatInput by remember { mutableStateOf("") }
+    var passwordError by remember { mutableStateOf<String?>(null) }
 
-    var webUrl by remember { mutableStateOf(initialUrl) }
+    var webUrl by remember { mutableStateOf(initialUrl) }   // что показываем
+    var urlInput by remember { mutableStateOf(initialUrl) } // что набирают в поле
     var kioskMode by remember { mutableStateOf(initialKioskMode) }
 
     val swipeThreshold = 100
@@ -274,35 +271,59 @@ fun KioskScreen(
             onCommandDetected = onCommandDetected
         )
 
-        // Диалог пароля
+        // Вход в настройки. При первом входе администратор сам придумывает пароль
         if (showPasswordDialog) {
+            val creating = !lock.isSet()
+            val close = {
+                showPasswordDialog = false
+                passwordInput = ""
+                repeatInput = ""
+                passwordError = null
+            }
             AlertDialog(
-                onDismissRequest = { showPasswordDialog = false },
-                title = { Text("Введите пароль") },
+                onDismissRequest = close,
+                title = { Text(if (creating) "Придумайте пароль настроек" else "Введите пароль") },
                 text = {
                     Column {
-                        Text("Для доступа к панели введите пароль:")
+                        Text(if (creating) "Запишите его: без него настройки панели не открыть." else "Пароль настроек панели:")
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedTextField(
                             value = passwordInput,
                             onValueChange = { passwordInput = it },
-                            label = { Text("Пароль") }
+                            label = { Text("Пароль") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
                         )
+                        if (creating) {
+                            OutlinedTextField(
+                                value = repeatInput,
+                                onValueChange = { repeatInput = it },
+                                label = { Text("Ещё раз") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                            )
+                        }
+                        passwordError?.let { Text(it, color = Color(0xFFB71C1C)) }
                     }
                 },
                 confirmButton = {
                     TextButton(
                         onClick = {
-                            if (passwordInput == correctPassword) {
+                            passwordError = when {
+                                creating && passwordInput.length < SettingsLock.MIN_LENGTH ->
+                                    "Минимум ${SettingsLock.MIN_LENGTH} символов"
+                                creating && passwordInput != repeatInput -> "Пароли не совпали"
+                                creating -> { lock.set(passwordInput); null }
+                                else -> lock.check(passwordInput)
+                            }
+                            if (passwordError == null) {
+                                close()
                                 panelVisible = true
-                                showPasswordDialog = false
-                                passwordInput = ""
                             } else {
-                                Toast.makeText(
-                                    context,
-                                    "Неверный пароль",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                passwordInput = ""
+                                repeatInput = ""
                             }
                         }
                     ) {
@@ -310,12 +331,7 @@ fun KioskScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(
-                        onClick = {
-                            showPasswordDialog = false
-                            passwordInput = ""
-                        }
-                    ) {
+                    TextButton(onClick = close) {
                         Text("Отмена")
                     }
                 }
@@ -358,14 +374,22 @@ fun KioskScreen(
                         Text("URL страницы:", color = Color.White)
                         Spacer(modifier = Modifier.height(4.dp))
                         TextField(
-                            value = webUrl,
-                            onValueChange = { webUrl = it },
+                            value = urlInput,
+                            onValueChange = { urlInput = it },
+                            placeholder = { Text("http://сервер/room/1") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Button(
-                            onClick = { onUrlChange(webUrl) },
+                            onClick = {
+                                var value = urlInput.trim()
+                                if (value.isNotEmpty() && !value.contains("://")) value = "http://$value"
+                                urlInput = value
+                                webUrl = value
+                                onUrlChange(value)
+                            },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Применить URL")
@@ -474,10 +498,14 @@ fun WebViewScreen(
 ) {
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
 
+    var failed by remember { mutableStateOf(false) }
+
+    // Страница обновляет себя сама. Здесь — запасное обновление и возврат после обрыва связи
     LaunchedEffect(url) {
         while (true) {
-            delay(60_000)
-            webViewInstance?.reload()
+            delay(if (failed) 10_000 else 60_000)
+            if (url.isEmpty()) continue
+            if (failed) webViewInstance?.loadUrl(url) else webViewInstance?.reload()
         }
     }
 
@@ -494,9 +522,25 @@ fun WebViewScreen(
                 settings.domStorageEnabled = true
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
 
                 webViewClient = object : WebViewClient() {
+                    override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                        if (pageUrl?.startsWith("http") == true) failed = false
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        failed = true
+                        onCommandDetected("white") // статус неизвестен: не оставляем старый цвет
+                        view?.showMessage("Нет связи с сервером", "Панель подключится сама, как только связь появится")
+                    }
+
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
@@ -510,12 +554,25 @@ fun WebViewScreen(
                         return super.shouldOverrideUrlLoading(view, request)
                     }
                 }
-                loadUrl(url)
                 webViewInstance = this
             }
-        },
-        update = { webView ->
-            webView.loadUrl(url)
         }
     )
+
+    LaunchedEffect(url, webViewInstance) {
+        val view = webViewInstance ?: return@LaunchedEffect
+        failed = false
+        if (url.isEmpty()) {
+            view.showMessage("Панель не настроена", "Проведите пальцем по экрану слева направо и укажите адрес комнаты")
+        } else {
+            view.loadUrl(url)
+        }
+    }
+}
+
+private fun WebView.showMessage(title: String, hint: String) {
+    val html = "<meta name=viewport content='width=device-width'><body style='margin:0;height:100vh;display:flex;" +
+        "flex-direction:column;align-items:center;justify-content:center;text-align:center;background:#1a1a2e;" +
+        "color:#fff;font-family:sans-serif'><h1 style='font-weight:300'>$title</h1><p style='opacity:.8'>$hint</p>"
+    loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
 }
