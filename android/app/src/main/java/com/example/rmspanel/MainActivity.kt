@@ -5,12 +5,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.*
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -47,6 +50,8 @@ class MainActivity : ComponentActivity() {
 
     private var currentUrl: String = ""
     private var kioskModeEnabled: Boolean = false
+    private var lastLed: String? = null
+    private var ledErrorShown = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -172,6 +177,8 @@ class MainActivity : ComponentActivity() {
      * handleRmspanel(param): отправляем команду через echo+su
      */
     private fun handleRmspanel(param: String) {
+        if (param == lastLed) return
+        lastLed = param
         val command = when (param) {
             "red"   -> "echo w 0x04 > /sys/devices/platform/led_con_h/zigbee_reset"
             "blue"  -> "echo w 0x06 > /sys/devices/platform/led_con_h/zigbee_reset"
@@ -199,9 +206,11 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 e.printStackTrace()
                 runOnUiThread {
+                    if (ledErrorShown) return@runOnUiThread
+                    ledErrorShown = true
                     Toast.makeText(
                         this@MainActivity,
-                        "Ошибка при выполнении команды: ${e.message}",
+                        "Подсветка недоступна, нужен root: ${e.message}",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -239,6 +248,8 @@ fun KioskScreen(
     isDeviceOwner: Boolean
 ) {
     val context = LocalContext.current
+
+    BackHandler { } // «Назад» не должна закрывать панель
 
     var panelVisible by remember { mutableStateOf(false) }
     var showPasswordDialog by remember { mutableStateOf(false) }
@@ -396,14 +407,14 @@ fun KioskScreen(
                         }
 
                         Spacer(modifier = Modifier.height(24.dp))
-                        Divider(color = Color.Gray)
+                        HorizontalDivider(color = Color.Gray)
                         Spacer(modifier = Modifier.height(16.dp))
 
                         // Киоск-режим переключатель
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
                                 Text("Киоск-режим", color = Color.White)
@@ -447,7 +458,7 @@ fun KioskScreen(
                         }
 
                         Spacer(modifier = Modifier.height(16.dp))
-                        Divider(color = Color.Gray)
+                        HorizontalDivider(color = Color.Gray)
                         Spacer(modifier = Modifier.height(16.dp))
 
                         // Кнопка лаунчера
@@ -498,81 +509,94 @@ fun WebViewScreen(
 ) {
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
 
-    var failed by remember { mutableStateOf(false) }
+    // Текст поверх страницы, когда статус комнаты неизвестен. null — страница загружена
+    var problem by remember { mutableStateOf<String?>(null) }
+    var loadFailed by remember { mutableStateOf(false) }
 
     // Страница обновляет себя сама. Здесь — запасное обновление и возврат после обрыва связи
-    LaunchedEffect(url) {
+    LaunchedEffect(url, webViewInstance, problem != null) {
+        val view = webViewInstance ?: return@LaunchedEffect
+        if (url.isEmpty()) return@LaunchedEffect
+        if (problem == null && view.url == null) view.loadUrl(url)
         while (true) {
-            delay(if (failed) 10_000 else 60_000)
-            if (url.isEmpty()) continue
-            if (failed) webViewInstance?.loadUrl(url) else webViewInstance?.reload()
+            delay(if (problem != null) 10_000 else 60_000)
+            view.loadUrl(url)
         }
     }
+    LaunchedEffect(url) {
+        problem = null
+        webViewInstance?.let { if (url.isNotEmpty() && it.url != null) it.loadUrl(url) }
+    }
 
-    AndroidView(
-        modifier = modifier,
-        factory = { context ->
-            WebView(context).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+    Box(modifier) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
 
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
 
-                webViewClient = object : WebViewClient() {
-                    override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
-                        if (pageUrl?.startsWith("http") == true) failed = false
-                    }
+                    webViewClient = object : WebViewClient() {
+                        private fun fail(request: WebResourceRequest?, text: String) {
+                            if (request?.isForMainFrame != true) return
+                            loadFailed = true
+                            problem = text
+                            onCommandDetected("white") // статус неизвестен: не оставляем старый цвет
+                        }
 
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: WebResourceError?
-                    ) {
-                        if (request?.isForMainFrame != true) return
-                        failed = true
-                        onCommandDetected("white") // статус неизвестен: не оставляем старый цвет
-                        view?.showMessage("Нет связи с сервером", "Панель подключится сама, как только связь появится")
-                    }
+                        override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                            loadFailed = false
+                        }
 
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): Boolean {
-                        val uri = request?.url
-                        val param = uri?.getQueryParameter("rmspanel")
-                        if (param != null) {
-                            onCommandDetected(param)
+                        override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                            if (loadFailed || problem == null) return
+                            problem = null
+                            // Редиректа могло не быть: возвращаем цвет по адресу открытой страницы
+                            pageUrl?.let { Uri.parse(it).getQueryParameter("rmspanel") }?.let(onCommandDetected)
+                        }
+
+                        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) =
+                            fail(request, "Нет связи с сервером")
+
+                        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, response: WebResourceResponse?) =
+                            fail(request, "Сервер ответил ошибкой ${response?.statusCode ?: ""}")
+
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            request?.url?.getQueryParameter("rmspanel")?.let(onCommandDetected)
                             return false
                         }
-                        return super.shouldOverrideUrlLoading(view, request)
                     }
+                    webViewInstance = this
                 }
-                webViewInstance = this
             }
-        }
-    )
+        )
 
-    LaunchedEffect(url, webViewInstance) {
-        val view = webViewInstance ?: return@LaunchedEffect
-        failed = false
         if (url.isEmpty()) {
-            view.showMessage("Панель не настроена", "Проведите пальцем по экрану слева направо и укажите адрес комнаты")
+            Message("Панель не настроена", "Проведите пальцем по экрану слева направо и укажите адрес комнаты")
         } else {
-            view.loadUrl(url)
+            problem?.let { Message(it, "Панель подключится сама, как только связь появится") }
         }
     }
 }
 
-private fun WebView.showMessage(title: String, hint: String) {
-    val html = "<meta name=viewport content='width=device-width'><body style='margin:0;height:100vh;display:flex;" +
-        "flex-direction:column;align-items:center;justify-content:center;text-align:center;background:#1a1a2e;" +
-        "color:#fff;font-family:sans-serif'><h1 style='font-weight:300'>$title</h1><p style='opacity:.8'>$hint</p>"
-    loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+@Composable
+private fun Message(title: String, hint: String) {
+    Column(
+        modifier = Modifier.fillMaxSize().background(Color(0xFF1A1A2E)),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(title, color = Color.White, style = MaterialTheme.typography.displaySmall)
+        Spacer(modifier = Modifier.height(16.dp))
+        Text(hint, color = Color.LightGray, style = MaterialTheme.typography.titleMedium)
+    }
 }
